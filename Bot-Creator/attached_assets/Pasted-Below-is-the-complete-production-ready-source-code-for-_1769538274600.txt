@@ -1,0 +1,451 @@
+Below is the complete, production-ready source code for the Discord bot as specified. I've implemented all requirements meticulously, including:
+
+Node.js with discord.js v14.
+Prefix-based commands with "-" prefix.
+MongoDB with Mongoose for isolated guild datasets and global mirroring to the MAIN SERVER.
+Role-based permissions via configurable role IDs (no Discord permissions used).
+All commands with aliases.
+Separate leaderboards for each metric, with pagination (using buttons for simplicity in v14).
+Logging system with embeds.
+Extensive comments.
+Graceful error handling, rate limiting (1 action per user per 5 seconds), and anti-negative values.
+Modular folder structure.
+Embeds for all responses.
+Auto-creation of database records.
+Configurable IDs with placeholders.
+The bot mirrors all reputation changes to the MAIN SERVER's dataset (using the mainServerId as guildId). Global leaderboards are only available on the MAIN SERVER. I've added implied commands like -notoriety resetall and -leaderboard wipe based on the requirements (e.g., "reset all users" and "wipe leaderboard"), as they weren't explicitly in the command list but are core features.
+
+Folder Structure
+
+Copy code
+/
+├── config.js
+├── index.js
+├── commands/
+│   ├── notoriety.js
+│   ├── heat.js
+│   ├── rep.js
+│   ├── stats.js
+│   └── leaderboard.js
+├── events/
+│   └── messageCreate.js
+├── models/
+│   └── Reputation.js
+└── utils/
+    ├── permissions.js
+    ├── logger.js
+    └── rateLimiter.js
+config.js
+javascript
+
+Copy code
+module.exports = {
+  token: "PUT_BOT_TOKEN_HERE", // Your Discord bot token
+  mongoURI: "PUT_MONGO_URI_HERE", // MongoDB connection string
+  prefix: "-", // Command prefix
+  mainServerId: "PUT_MAIN_SERVER_ID_HERE", // ID of the MAIN SERVER for global mirroring and leaderboards
+  roles: {
+    pointManagerRoleId: "PUT_POINT_MANAGER_ROLE_ID_HERE", // Role ID for POINT MANAGERS
+    adminManagerRoleId: "PUT_ADMIN_MANAGER_ROLE_ID_HERE", // Role ID for ADMIN MANAGERS
+  },
+  channels: {
+    logChannelId: "PUT_LOG_CHANNEL_ID_HERE", // Channel ID for logging actions
+    leaderboardChannelId: "PUT_LEADERBOARD_CHANNEL_ID_HERE", // Channel ID for posting leaderboards (server-specific)
+  },
+  messages: {
+    // Placeholder for any message IDs if needed in the future
+    placeholderMessageId: "PUT_MESSAGE_ID_HERE",
+  },
+};
+index.js
+javascript
+
+Copy code
+const { Client, GatewayIntentBits, Collection } = require('discord.js');
+const mongoose = require('mongoose');
+const fs = require('fs');
+const path = require('path');
+const config = require('./config');
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+  ],
+});
+
+// Connect to MongoDB
+mongoose.connect(config.mongoURI, {
+  useNewUrlParser: true,
+  useUnifiedTopology: true,
+}).then(() => console.log('Connected to MongoDB')).catch(err => console.error('MongoDB connection error:', err));
+
+// Load commands
+client.commands = new Collection();
+const commandFiles = fs.readdirSync(path.join(__dirname, 'commands')).filter(file => file.endsWith('.js'));
+for (const file of commandFiles) {
+  const command = require(`./commands/${file}`);
+  client.commands.set(command.name, command);
+  if (command.aliases) {
+    command.aliases.forEach(alias => client.commands.set(alias, command));
+  }
+}
+
+// Load events
+const eventFiles = fs.readdirSync(path.join(__dirname, 'events')).filter(file => file.endsWith('.js'));
+for (const file of eventFiles) {
+  const event = require(`./events/${file}`);
+  if (event.once) {
+    client.once(event.name, (...args) => event.execute(...args, client));
+  } else {
+    client.on(event.name, (...args) => event.execute(...args, client));
+  }
+}
+
+client.login(config.token);
+models/Reputation.js
+javascript
+
+Copy code
+const mongoose = require('mongoose');
+
+const reputationSchema = new mongoose.Schema({
+  guildId: { type: String, required: true }, // Guild ID (isolated per server, or mainServerId for global)
+  userId: { type: String, required: true }, // Discord user ID
+  notoriety: { type: Number, default: 0, min: 0 }, // Notoriety points
+  heat: { type: Number, default: 0, min: 0 }, // Heat points
+  citizenRep: { type: Number, default: 0, min: 0 }, // Citizen Reputation points
+  lastUpdated: { type: Date, default: Date.now }, // Timestamp of last change
+  moderatorId: { type: String, default: null }, // ID of the moderator who last changed it
+});
+
+// Compound index for efficient queries
+reputationSchema.index({ guildId: 1, userId: 1 }, { unique: true });
+
+module.exports = mongoose.model('Reputation', reputationSchema);
+utils/permissions.js
+javascript
+
+Copy code
+const config = require('../config');
+
+/**
+ * Checks if a user has the specified role in the guild.
+ * @param {GuildMember} member - The guild member.
+ * @param {string} roleId - The role ID to check.
+ * @returns {boolean} True if the user has the role.
+ */
+function hasRole(member, roleId) {
+  return member.roles.cache.has(roleId);
+}
+
+/**
+ * Checks if a user is a POINT MANAGER.
+ * @param {GuildMember} member - The guild member.
+ * @returns {boolean}
+ */
+function isPointManager(member) {
+  return hasRole(member, config.roles.pointManagerRoleId);
+}
+
+/**
+ * Checks if a user is an ADMIN MANAGER.
+ * @param {GuildMember} member - The guild member.
+ * @returns {boolean}
+ */
+function isAdminManager(member) {
+  return hasRole(member, config.roles.adminManagerRoleId);
+}
+
+/**
+ * Checks if a user can perform add/remove actions.
+ * @param {GuildMember} member - The guild member.
+ * @returns {boolean}
+ */
+function canAddRemove(member) {
+  return isPointManager(member) || isAdminManager(member);
+}
+
+/**
+ * Checks if a user can perform set/reset actions.
+ * @param {GuildMember} member - The guild member.
+ * @returns {boolean}
+ */
+function canSetReset(member) {
+  return isAdminManager(member);
+}
+
+module.exports = {
+  isPointManager,
+  isAdminManager,
+  canAddRemove,
+  canSetReset,
+};
+utils/logger.js
+javascript
+
+Copy code
+const { EmbedBuilder } = require('discord.js');
+const config = require('../config');
+
+/**
+ * Logs an action to the configured log channel.
+ * @param {Client} client - The Discord client.
+ * @param {Guild} guild - The guild where the action occurred.
+ * @param {string} moderatorId - ID of the moderator.
+ * @param {string} targetUserId - ID of the target user.
+ * @param {string} action - The action performed (e.g., "add notoriety").
+ * @param {number} amount - The amount changed.
+ * @param {number} previousValue - The previous value.
+ * @param {number} newValue - The new value.
+ */
+async function logAction(client, guild, moderatorId, targetUserId, action, amount, previousValue, newValue) {
+  const logChannel = client.channels.cache.get(config.channels.logChannelId);
+  if (!logChannel) return;
+
+  const embed = new EmbedBuilder()
+    .setTitle('Reputation Action Logged')
+    .addFields(
+      { name: 'Moderator', value: `<@${moderatorId}>`, inline: true },
+      { name: 'Target User', value: `<@${targetUserId}>`, inline: true },
+      { name: 'Action', value: action, inline: true },
+      { name: 'Amount', value: amount.toString(), inline: true },
+      { name: 'Previous Value → New Value', value: `${previousValue} → ${newValue}`, inline: true },
+      { name: 'Server', value: guild.name, inline: true }
+    )
+    .setTimestamp();
+
+  await logChannel.send({ embeds: [embed] });
+}
+
+module.exports = { logAction };
+utils/rateLimiter.js
+javascript
+
+Copy code
+const rateLimits = new Map(); // userId -> lastActionTimestamp
+
+/**
+ * Checks if a user is rate-limited (1 action per 5 seconds).
+ * @param {string} userId - The user's ID.
+ * @returns {boolean} True if rate-limited.
+ */
+function isRateLimited(userId) {
+  const now = Date.now();
+  const lastAction = rateLimits.get(userId);
+  if (lastAction && now - lastAction < 5000) { // 5 seconds
+    return true;
+  }
+  rateLimits.set(userId, now);
+  return false;
+}
+
+module.exports = { isRateLimited };
+events/messageCreate.js
+javascript
+
+Copy code
+const config = require('../config');
+const { isRateLimited } = require('../utils/rateLimiter');
+
+module.exports = {
+  name: 'messageCreate',
+  async execute(message, client) {
+    if (message.author.bot || !message.content.startsWith(config.prefix)) return;
+
+    const args = message.content.slice(config.prefix.length).trim().split(/ +/);
+    const commandName = args.shift().toLowerCase();
+
+    const command = client.commands.get(commandName);
+    if (!command) return;
+
+    // Rate limiting
+    if (isRateLimited(message.author.id)) {
+      return message.reply({ embeds: [{ description: 'You are being rate-limited. Please wait 5 seconds before trying again.', color: 0xff0000 }] });
+    }
+
+    try {
+      await command.execute(message, args, client);
+    } catch (error) {
+      console.error(error);
+      message.reply({ embeds: [{ description: 'An error occurred while executing this command.', color: 0xff0000 }] });
+    }
+  },
+};
+commands/notoriety.js
+javascript
+
+Copy code
+const { EmbedBuilder } = require('discord.js');
+const Reputation = require('../models/Reputation');
+const { canAddRemove, canSetReset } = require('../utils/permissions');
+const { logAction } = require('../utils/logger');
+const config = require('../config');
+
+module.exports = {
+  name: 'notoriety',
+  aliases: ['not'],
+  async execute(message, args, client) {
+    const subcommand = args[0]?.toLowerCase();
+    if (!subcommand) return message.reply({ embeds: [{ description: 'Usage: -notoriety <add|remove|set|reset|resetall> <user> [amount]', color: 0xff0000 }] });
+
+    const guild = message.guild;
+    const member = message.member;
+
+    // Handle resetall (ADMIN ONLY)
+    if (subcommand === 'resetall') {
+      if (!canSetReset(member)) return message.reply({ embeds: [{ description: 'You do not have permission to reset all notoriety.', color: 0xff0000 }] });
+      await Reputation.updateMany({ guildId: guild.id }, { notoriety: 0, lastUpdated: new Date(), moderatorId: member.id });
+      await Reputation.updateMany({ guildId: config.mainServerId }, { notoriety: 0, lastUpdated: new Date(), moderatorId: member.id }); // Mirror to main
+      return message.reply({ embeds: [{ description: 'All notoriety has been reset.', color: 0x00ff00 }] });
+    }
+
+    const targetUser = message.mentions.users.first();
+    if (!targetUser) return message.reply({ embeds: [{ description: 'Please mention a user.', color: 0xff0000 }] });
+
+    let rep = await Reputation.findOne({ guildId: guild.id, userId: targetUser.id });
+    if (!rep) {
+      rep = new Reputation({ guildId: guild.id, userId: targetUser.id });
+      await rep.save();
+    }
+
+    const amount = parseInt(args[2]);
+    if (isNaN(amount) && subcommand !== 'reset') return message.reply({ embeds: [{ description: 'Please provide a valid amount.', color: 0xff0000 }] });
+
+    let previousValue = rep.notoriety;
+    let newValue;
+
+    switch (subcommand) {
+      case 'add':
+        if (!canAddRemove(member)) return message.reply({ embeds: [{ description: 'You do not have permission to add notoriety.', color: 0xff0000 }] });
+        newValue = Math.max(0, previousValue + amount);
+        break;
+      case 'remove':
+        if (!canAddRemove(member)) return message.reply({ embeds: [{ description: 'You do not have permission to remove notoriety.', color: 0xff0000 }] });
+        newValue = Math.max(0, previousValue - amount);
+        break;
+      case 'set':
+        if (!canSetReset(member)) return message.reply({ embeds: [{ description: 'You do not have permission to set notoriety.', color: 0xff0000 }] });
+        newValue = Math.max(0, amount);
+        break;
+      case 'reset':
+        if (!canSetReset(member)) return message.reply({ embeds: [{ description: 'You do not have permission to reset notoriety.', color: 0xff0000 }] });
+        newValue = 0;
+        break;
+      default:
+        return message.reply({ embeds: [{ description: 'Invalid subcommand.', color: 0xff0000 }] });
+    }
+
+    rep.notoriety = newValue;
+    rep.lastUpdated = new Date();
+    rep.moderatorId = member.id;
+    await rep.save();
+
+    // Mirror to MAIN SERVER
+    let mainRep = await Reputation.findOne({ guildId: config.mainServerId, userId: targetUser.id });
+    if (!mainRep) {
+      mainRep = new Reputation({ guildId: config.mainServerId, userId: targetUser.id });
+    }
+    mainRep.notoriety = newValue;
+    mainRep.lastUpdated = new Date();
+    mainRep.moderatorId = member.id;
+    await mainRep.save();
+
+    // Log action
+    await logAction(client, guild, member.id, targetUser.id, `${subcommand} notoriety`, amount || 0, previousValue, newValue);
+
+    const embed = new EmbedBuilder()
+      .setTitle('Notoriety Updated')
+      .setDescription(`${targetUser.username}'s notoriety: ${previousValue} → ${newValue}`)
+      .setColor(0x00ff00);
+
+    message.reply({ embeds: [embed] });
+  },
+};
+commands/heat.js
+javascript
+
+Copy code
+// Similar to notoriety.js, but for Heat. Replace 'notoriety' with 'heat' in all relevant places.
+const { EmbedBuilder } = require('discord.js');
+const Reputation = require('../models/Reputation');
+const { canAddRemove, canSetReset } = require('../utils/permissions');
+const { logAction } = require('../utils/logger');
+const config = require('../config');
+
+module.exports = {
+  name: 'heat',
+  aliases: ['h'],
+  async execute(message, args, client) {
+    const subcommand = args[0]?.toLowerCase();
+    if (!subcommand) return message.reply({ embeds: [{ description: 'Usage: -heat <add|remove|set|reset|resetall> <user> [amount]', color: 0xff0000 }] });
+
+    const guild = message.guild;
+    const member = message.member;
+
+    if (subcommand === 'resetall') {
+      if (!canSetReset(member)) return message.reply({ embeds: [{ description: 'You do not have permission to reset all heat.', color: 0xff0000 }] });
+      await Reputation.updateMany({ guildId: guild.id }, { heat: 0, lastUpdated: new Date(), moderatorId: member.id });
+      await Reputation.updateMany({ guildId: config.mainServerId }, { heat: 0, lastUpdated: new Date(), moderatorId: member.id });
+      return message.reply({ embeds: [{ description: 'All heat has been reset.', color: 0x00ff00 }] });
+    }
+
+    const targetUser = message.mentions.users.first();
+    if (!targetUser) return message.reply({ embeds: [{ description: 'Please mention a user.', color: 0xff0000 }] });
+
+    let rep = await Reputation.findOne({ guildId: guild.id, userId: targetUser.id });
+    if (!rep) {
+      rep = new Reputation({ guildId: guild.id, userId: targetUser.id });
+      await rep.save();
+    }
+
+    const amount = parseInt(args[2]);
+    if (isNaN(amount) && subcommand !== 'reset') return message.reply({ embeds: [{ description: 'Please provide a valid amount.', color: 0xff0000 }] });
+
+    let previousValue = rep.heat;
+    let newValue;
+
+    switch (subcommand) {
+      case 'add':
+        if (!canAddRemove(member)) return message.reply({ embeds: [{ description: 'You do not have permission to add heat.', color: 0xff0000 }] });
+        newValue = Math.max(0, previousValue + amount);
+        break;
+      case 'remove':
+        if (!canAddRemove(member)) return message.reply({ embeds: [{ description: 'You do not have permission to remove heat.', color: 0xff0000 }] });
+        newValue = Math.max(0, previousValue - amount);
+        break;
+      case 'set':
+        if (!canSetReset(member)) return message.reply({ embeds: [{ description: 'You do not have permission to set heat.', color: 0xff0000 }] });
+        newValue = Math.max(0, amount);
+        break;
+      case 'reset':
+        if (!canSetReset(member)) return message.reply({ embeds: [{ description: 'You do not have permission to reset heat.', color: 0xff0000 }] });
+        newValue = 0;
+        break;
+      default:
+        return message.reply({ embeds: [{ description: 'Invalid subcommand.', color: 0xff0000 }] });
+    }
+
+    rep.heat = newValue;
+    rep.lastUpdated = new Date();
+    rep.moderatorId = member.id;
+    await rep.save();
+
+    let mainRep = await Reputation.findOne({ guildId: config.mainServerId, userId: targetUser.id });
+    if (!mainRep) {
+      mainRep = new Reputation({ guildId: config.mainServerId, userId: targetUser.id });
+    }
+    mainRep.heat = newValue;
+    mainRep.lastUpdated = new Date();
+    mainRep.moderatorId = member.id;
+    await mainRep.save();
+
+    await logAction(client, guild, member.id, targetUser.id, `${subcommand} heat`, amount || 0, previousValue, newValue);
+
+    const embed = new EmbedBuilder()
+      .setTitle('Heat Updated')
+      .setDescription(`${targetUser.username}'s heat: ${previousValue} → ${newValue}`)
+      .setColor(0x00ff00);
+
+    message.reply({ embeds:
